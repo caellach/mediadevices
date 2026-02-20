@@ -10,6 +10,7 @@ import (
 	"image"
 	"io"
 	"sync"
+	"sync/atomic"
 	"unsafe"
 
 	"github.com/pion/mediadevices/pkg/driver"
@@ -26,15 +27,17 @@ var (
 
 type camera struct {
 	name string
-	// mu protects cam, closed, and the fields they gate.
+
+	// mu protects cam and lifecycle-owned fields during open/close transitions.
 	mu  sync.Mutex
 	cam *C.camera
-	// closed guards against double closing.
-	closed bool
 
-	// ch delivers decoded frame data from the DirectShow callback to the Go reader.
+	// closed is read from callback goroutines; atomic avoids lock contention.
+	closed atomic.Bool
+
+	// ch delivers decoded frame data from callback -> reader.
 	ch chan []byte
-	// done is closed on Close() to unblock any in-flight imageCallback send.
+	// done is closed on Close() to unblock a pending callback send.
 	done chan struct{}
 
 	buf   []byte
@@ -95,9 +98,9 @@ func (c *camera) Open() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+	c.closed.Store(false)
 	c.ch = make(chan []byte)
 	c.done = make(chan struct{})
-	c.closed = false
 	c.cam = &C.camera{
 		name: C.CString(c.name),
 	}
@@ -120,8 +123,15 @@ func imageCallback(cam uintptr) {
 	if !ok {
 		return
 	}
+	if cb.closed.Load() {
+		return
+	}
 
 	copy(cb.bufGo, cb.buf)
+
+	// Guard callback races with teardown. If Close() already won, either done is
+	// closed (select exits) or channel send may panic if closed concurrently.
+	defer func() { _ = recover() }()
 	select {
 	case cb.ch <- cb.bufGo:
 	case <-cb.done:
@@ -129,57 +139,66 @@ func imageCallback(cam uintptr) {
 }
 
 func (c *camera) Close() error {
+	c.closed.Store(true)
+
 	c.mu.Lock()
-	if c.closed {
-		c.mu.Unlock()
-		return nil
-	}
-	c.closed = true
 	cam := c.cam
+	ch := c.ch
+	done := c.done
 	c.cam = nil
+	c.ch = nil
+	c.done = nil
 	c.mu.Unlock()
 
-	// Remove from callbacks map so no new imageCallback calls find this cam
 	callbacksMu.Lock()
 	delete(callbacks, uintptr(unsafe.Pointer(cam)))
 	callbacksMu.Unlock()
 
-	close(c.done)
-
+	if done != nil {
+		close(done)
+	}
 	if cam != nil {
 		C.free(unsafe.Pointer(cam.name))
 		C.freeCamera(cam)
 	}
-
-	close(c.ch)
+	if ch != nil {
+		close(ch)
+	}
 	return nil
 }
 
 func (c *camera) VideoRecord(p prop.Media) (video.Reader, error) {
 	C.CoInitializeEx(nil, C.COINIT_MULTITHREADED)
 
+	c.mu.Lock()
+	cam := c.cam
+	c.mu.Unlock()
+	if cam == nil {
+		return nil, fmt.Errorf("failed to open device: camera is not initialized")
+	}
+
 	nPix := p.Width * p.Height
 	c.buf = make([]byte, nPix*2)
 	c.bufGo = make([]byte, nPix*2)
-	c.cam.width = C.int(p.Width)
-	c.cam.height = C.int(p.Height)
+	cam.width = C.int(p.Width)
+	cam.height = C.int(p.Height)
 
 	switch p.FrameFormat {
 	case frame.FormatNV12:
-		c.cam.fcc = fourccNV12
+		cam.fcc = fourccNV12
 	default:
-		c.cam.fcc = fourccYUY2
+		cam.fcc = fourccYUY2
 	}
 
-	c.cam.buf = C.size_t(uintptr(unsafe.Pointer(&c.buf[0])))
+	cam.buf = C.size_t(uintptr(unsafe.Pointer(&c.buf[0])))
 
 	var errStr *C.char
-	if C.openCamera(c.cam, &errStr) != 0 {
+	if C.openCamera(cam, &errStr) != 0 {
 		return nil, fmt.Errorf("failed to open device: %s", C.GoString(errStr))
 	}
 
 	callbacksMu.Lock()
-	callbacks[uintptr(unsafe.Pointer(c.cam))] = c
+	callbacks[uintptr(unsafe.Pointer(cam))] = c
 	callbacksMu.Unlock()
 
 	img := &image.YCbCr{}
@@ -220,9 +239,15 @@ func (c *camera) Properties() []prop.Media {
 	if cam == nil {
 		return nil
 	}
+
 	properties := []prop.Media{}
 	for i := 0; i < int(cam.numProps); i++ {
 		p := C.getProp(cam, C.int(i))
+		w := int(p.width)
+		h := int(p.height)
+		if w <= 0 || h <= 0 {
+			continue
+		}
 		var fmt frame.Format
 		switch p.fcc {
 		case fourccYUY2:
@@ -234,8 +259,8 @@ func (c *camera) Properties() []prop.Media {
 		}
 		properties = append(properties, prop.Media{
 			Video: prop.Video{
-				Width:       int(p.width),
-				Height:      int(p.height),
+				Width:       w,
+				Height:      h,
 				FrameFormat: fmt,
 			},
 		})
