@@ -17,6 +17,7 @@ typedef struct
 {
   int width;
   int height;
+  int fps;
   uint32_t fcc;
   size_t buf;  // uintptr
 
@@ -53,6 +54,7 @@ char* getFriendlyName(cameraList* list, int i);
 
 #ifdef __cplusplus
 #include <windows.h>
+#include <atomic>
 #include <string>
 #include <dshow.h>
 std::string utf16Decode(LPOLESTR olestr);
@@ -73,10 +75,11 @@ class SampleGrabberCallback : public ISampleGrabberCB
 {
 private:
   camera* cam_;
+  std::atomic<ULONG> refCount_;
 
 public:
   inline SampleGrabberCallback(camera* cam)
-    : cam_(cam)
+    : cam_(cam), refCount_(1)
   {
   }
 
@@ -85,17 +88,21 @@ public:
 
   inline ULONG STDMETHODCALLTYPE AddRef() final
   {
-    return 2;
+    return ++refCount_;
   }
   inline ULONG STDMETHODCALLTYPE Release() final
   {
-    return 1;
+    ULONG n = --refCount_;
+    if (n == 0)
+      delete this;
+    return n;
   }
   inline HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) final
   {
     if (riid == IID_ISampleGrabberCB || riid == IID_IUnknown)
     {
       *ppv = (void*)static_cast<ISampleGrabberCB*>(this);
+      AddRef();
       return NOERROR;
     }
     return E_NOINTERFACE;

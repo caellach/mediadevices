@@ -149,6 +149,7 @@ func newParams(codecIface *C.vpx_codec_iface_t) (Params, error) {
 	}
 	return Params{
 		Deadline:                     time.Microsecond * time.Duration(C.VPX_DL_REALTIME),
+		Threads:                      uint(cfg.g_threads),
 		RateControlEndUsage:          RateControlMode(cfg.rc_end_usage),
 		RateControlUndershootPercent: uint(cfg.rc_undershoot_pct),
 		RateControlOvershootPercent:  uint(cfg.rc_overshoot_pct),
@@ -186,6 +187,9 @@ func newEncoder(r video.Reader, p prop.Media, params Params, codecIface *C.vpx_c
 	cfg.g_timebase.num = 1
 	cfg.g_timebase.den = 1000
 	cfg.g_lag_in_frames = C.uint(params.LagInFrames)
+	if params.Threads > 0 {
+		cfg.g_threads = C.uint(params.Threads)
+	}
 	cfg.rc_target_bitrate = C.uint(params.BitRate) / 1000
 	cfg.kf_max_dist = C.uint(params.KeyFrameInterval)
 

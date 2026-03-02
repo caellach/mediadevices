@@ -1,5 +1,11 @@
 #include <iostream>
 #include <unistd.h>
+#include <atomic>
+#include <cstdarg>
+#include <cstdlib>
+#include <cstdio>
+#include <mutex>
+#include <string>
 
 #include <dshow.h>
 #include <amvideo.h>
@@ -12,6 +18,97 @@
 
 static const uint32_t FOURCC_NV12 = 0x3231564E; // 'NV12'
 static const uint32_t FOURCC_YUY2 = 0x32595559; // 'YUY2'
+
+static bool dshowTraceEnabled()
+{
+  static int enabled = -1;
+  if (enabled == -1)
+  {
+    const char* v = getenv("SHARKBITE_DSHOW_TRACE");
+    enabled = (v != nullptr && v[0] == '1') ? 1 : 0;
+  }
+  return enabled == 1;
+}
+
+static std::string dshowTraceFilePath()
+{
+  const char* p = getenv("SHARKBITE_DSHOW_TRACE_FILE");
+  if (p != nullptr && p[0] != '\0')
+    return std::string(p);
+
+  const char* tmp = getenv("TEMP");
+  if (tmp != nullptr && tmp[0] != '\0')
+    return std::string(tmp) + "\\sharkbite-dshow-trace.log";
+
+  return "sharkbite-dshow-trace.log";
+}
+
+static void dshowTracef(const char* fmt, ...)
+{
+  if (!dshowTraceEnabled())
+    return;
+
+  static std::mutex mu;
+  static FILE* fp = nullptr;
+  static bool pathLogged = false;
+
+  char buf[2048];
+  va_list args;
+  va_start(args, fmt);
+  vsnprintf(buf, sizeof(buf), fmt, args);
+  va_end(args);
+
+  std::lock_guard<std::mutex> lock(mu);
+  if (fp == nullptr)
+  {
+    std::string path = dshowTraceFilePath();
+    fp = fopen(path.c_str(), "a");
+    if (fp != nullptr && !pathLogged)
+    {
+      fprintf(fp, "mediadevices/dshow-cpp: trace file %s\n", path.c_str());
+      fflush(fp);
+      pathLogged = true;
+    }
+  }
+
+  if (fp != nullptr)
+  {
+    fprintf(fp, "mediadevices/dshow-cpp: %s\n", buf);
+    fflush(fp);
+  }
+}
+
+static HRESULT findStreamConfig(
+    ICaptureGraphBuilder2* captureGraph,
+    IBaseFilter* captureFilter,
+    IAMStreamConfig** streamConfig,
+    bool preferPreview)
+{
+  if (captureGraph == nullptr || captureFilter == nullptr || streamConfig == nullptr)
+    return E_POINTER;
+
+  *streamConfig = nullptr;
+  const GUID* firstCategory = preferPreview ? &PIN_CATEGORY_PREVIEW : &PIN_CATEGORY_CAPTURE;
+  const GUID* secondCategory = preferPreview ? &PIN_CATEGORY_CAPTURE : &PIN_CATEGORY_PREVIEW;
+
+  HRESULT hr = captureGraph->FindInterface(
+      firstCategory,
+      &MEDIATYPE_Video,
+      captureFilter,
+      IID_IAMStreamConfig,
+      (void**)streamConfig);
+  if (SUCCEEDED(hr) && *streamConfig != nullptr)
+    return hr;
+
+  // Some virtual cameras expose preview pin semantics only, while many
+  // hardware cameras expose capture pin semantics.
+  return captureGraph->FindInterface(
+      secondCategory,
+      &MEDIATYPE_Video,
+      captureFilter,
+      IID_IAMStreamConfig,
+      (void**)streamConfig);
+}
 
 // freeMediaType frees an AM_MEDIA_TYPE* allocated by GetStreamCaps.
 static void freeMediaType(AM_MEDIA_TYPE* mt)
@@ -243,10 +340,10 @@ int listResolution(camera* cam, const char** errstr)
   cam->props = nullptr;
 
   IMoniker* moniker = nullptr;
+  IGraphBuilder* graphBuilder = nullptr;
   IBaseFilter* captureFilter = nullptr;
   ICaptureGraphBuilder2* captureGraph = nullptr;
   IAMStreamConfig* config = nullptr;
-  IPin* src = nullptr;
 
   if (!selectCamera(cam, &moniker, errstr))
   {
@@ -266,21 +363,40 @@ int listResolution(camera* cam, const char** errstr)
   }
   safeRelease(&moniker);
 
-  src = getPin(captureFilter, PINDIR_OUTPUT);
-  if (src == nullptr)
+  if (FAILED(CoCreateInstance(
+          CLSID_FilterGraph, nullptr, CLSCTX_INPROC,
+          IID_IGraphBuilder, (void**)&graphBuilder)))
   {
-    *errstr = errGetConfig;
+    *errstr = errGraphBuilder;
+    goto fail;
+  }
+
+  if (FAILED(CoCreateInstance(
+          CLSID_CaptureGraphBuilder2, nullptr, CLSCTX_INPROC,
+          IID_ICaptureGraphBuilder2, (void**)&captureGraph)))
+  {
+    *errstr = errGraphBuilder;
+    goto fail;
+  }
+
+  if (FAILED(captureGraph->SetFiltergraph(graphBuilder)))
+  {
+    *errstr = errGraphBuilder;
+    goto fail;
+  }
+
+  if (FAILED(graphBuilder->AddFilter(captureFilter, L"capture")))
+  {
+    *errstr = errAddFilter;
     goto fail;
   }
 
   // Getting IAMStreamConfig is stub on Wine. Requires real Windows.
-  if (FAILED(src->QueryInterface(
-          IID_IAMStreamConfig, (void**)&config)))
+  if (FAILED(findStreamConfig(captureGraph, captureFilter, &config, false)))
   {
     *errstr = errGetConfig;
     goto fail;
   }
-  safeRelease(&src);
 
   {
     int count = 0, size = 0;
@@ -345,14 +461,15 @@ int listResolution(camera* cam, const char** errstr)
     cam->numProps = iProp;
   }
   safeRelease(&config);
+  safeRelease(&graphBuilder);
   safeRelease(&captureGraph);
   safeRelease(&captureFilter);
   safeRelease(&moniker);
   return 0;
 
 fail:
-  safeRelease(&src);
   safeRelease(&config);
+  safeRelease(&graphBuilder);
   safeRelease(&captureGraph);
   safeRelease(&captureFilter);
   safeRelease(&moniker);
@@ -369,15 +486,18 @@ int openCamera(camera* cam, const char** errstr)
 
   IMoniker* moniker = nullptr;
   IGraphBuilder* graphBuilder = nullptr;
+  ICaptureGraphBuilder2* captureGraph = nullptr;
   IBaseFilter* captureFilter = nullptr;
   IMediaControl* mediaControl = nullptr;
   IBaseFilter* grabberFilter = nullptr;
   ISampleGrabber* grabber = nullptr;
   IBaseFilter* nullFilter = nullptr;
-  IPin* src = nullptr;
-  IPin* dst = nullptr;
-  IPin* end = nullptr;
-  IPin* nul = nullptr;
+  HRESULT hr = S_OK;
+  const bool softwareDevice = (cam->name != nullptr && strncmp(cam->name, "@device:sw:", 11) == 0);
+  const GUID* firstCategory = nullptr;
+  const GUID* secondCategory = nullptr;
+  const char* firstCategoryName = nullptr;
+  const char* secondCategoryName = nullptr;
 
   if (!selectCamera(cam, &moniker, errstr))
   {
@@ -412,6 +532,20 @@ int openCamera(camera* cam, const char** errstr)
     goto fail;
   }
 
+  if (FAILED(CoCreateInstance(
+          CLSID_CaptureGraphBuilder2, nullptr, CLSCTX_INPROC,
+          IID_ICaptureGraphBuilder2, (void**)&captureGraph)))
+  {
+    *errstr = errGraphBuilder;
+    goto fail;
+  }
+
+  if (FAILED(captureGraph->SetFiltergraph(graphBuilder)))
+  {
+    *errstr = errGraphBuilder;
+    goto fail;
+  }
+
   if (FAILED(graphBuilder->AddFilter(captureFilter, L"capture")))
   {
     *errstr = errAddFilter;
@@ -421,49 +555,61 @@ int openCamera(camera* cam, const char** errstr)
   // Configure the capture pin format via IAMStreamConfig so the pin
   // negotiation succeeds for both FORMAT_VideoInfo and FORMAT_VideoInfo2.
   {
-    IPin* capturePin = getPin(captureFilter, PINDIR_OUTPUT);
-    if (capturePin != nullptr)
+    IAMStreamConfig* streamConfig = nullptr;
+    if (SUCCEEDED(findStreamConfig(captureGraph, captureFilter, &streamConfig, softwareDevice)) &&
+        streamConfig != nullptr)
     {
-      IAMStreamConfig* streamConfig = nullptr;
-      if (SUCCEEDED(capturePin->QueryInterface(IID_IAMStreamConfig, (void**)&streamConfig)))
+      int count = 0, size = 0;
+      if (SUCCEEDED(streamConfig->GetNumberOfCapabilities(&count, &size)))
       {
-        int count = 0, size = 0;
-        if (SUCCEEDED(streamConfig->GetNumberOfCapabilities(&count, &size)))
+        for (int i = 0; i < count; ++i)
         {
-          for (int i = 0; i < count; ++i)
+          VIDEO_STREAM_CONFIG_CAPS caps;
+          AM_MEDIA_TYPE* mt = nullptr;
+          if (FAILED(streamConfig->GetStreamCaps(i, &mt, (BYTE*)&caps)))
+            continue;
+
+          if (mt->majortype != MEDIATYPE_Video || mt->pbFormat == nullptr)
           {
-            VIDEO_STREAM_CONFIG_CAPS caps;
-            AM_MEDIA_TYPE* mt = nullptr;
-            if (FAILED(streamConfig->GetStreamCaps(i, &mt, (BYTE*)&caps)))
-              continue;
-
-            if (mt->majortype != MEDIATYPE_Video || mt->pbFormat == nullptr)
-            {
-              freeMediaType(mt);
-              continue;
-            }
-
-            BITMAPINFOHEADER* bmi = nullptr;
-            if (mt->formattype == FORMAT_VideoInfo)
-              bmi = &((VIDEOINFOHEADER*)mt->pbFormat)->bmiHeader;
-            else if (mt->formattype == FORMAT_VideoInfo2)
-              bmi = &((VIDEOINFOHEADER2*)mt->pbFormat)->bmiHeader;
-
-            if (bmi != nullptr &&
-                bmi->biWidth == cam->width &&
-                bmi->biHeight == cam->height &&
-                mt->subtype.Data1 == cam->fcc)
-            {
-              streamConfig->SetFormat(mt);
-              freeMediaType(mt);
-              break;
-            }
             freeMediaType(mt);
+            continue;
           }
+
+          BITMAPINFOHEADER* bmi = nullptr;
+          if (mt->formattype == FORMAT_VideoInfo)
+            bmi = &((VIDEOINFOHEADER*)mt->pbFormat)->bmiHeader;
+          else if (mt->formattype == FORMAT_VideoInfo2)
+            bmi = &((VIDEOINFOHEADER2*)mt->pbFormat)->bmiHeader;
+
+          if (bmi != nullptr &&
+              bmi->biWidth == cam->width &&
+              bmi->biHeight == cam->height &&
+              mt->subtype.Data1 == cam->fcc)
+          {
+            // Explicitly set frame interval; some virtual cameras expose
+            // unstable/default cadence if this remains unspecified.
+            if (cam->fps > 0)
+            {
+              REFERENCE_TIME rt = 10000000LL / cam->fps; // 100ns units
+              if (mt->formattype == FORMAT_VideoInfo)
+              {
+                VIDEOINFOHEADER* vih = (VIDEOINFOHEADER*)mt->pbFormat;
+                vih->AvgTimePerFrame = rt;
+              }
+              else if (mt->formattype == FORMAT_VideoInfo2)
+              {
+                VIDEOINFOHEADER2* vih2 = (VIDEOINFOHEADER2*)mt->pbFormat;
+                vih2->AvgTimePerFrame = rt;
+              }
+            }
+            streamConfig->SetFormat(mt);
+            freeMediaType(mt);
+            break;
+          }
+          freeMediaType(mt);
         }
-        safeRelease(&streamConfig);
       }
-      safeRelease(&capturePin);
+      safeRelease(&streamConfig);
     }
   }
 
@@ -517,59 +663,119 @@ int openCamera(camera* cam, const char** errstr)
     goto fail;
   }
 
-  HRESULT hr;
-  src = getPin(captureFilter, PINDIR_OUTPUT);
-  dst = getPin(grabberFilter, PINDIR_INPUT);
-  if (src == nullptr || dst == nullptr ||
-      FAILED(hr = graphBuilder->Connect(src, dst)))
+  firstCategory = softwareDevice ? &PIN_CATEGORY_PREVIEW : &PIN_CATEGORY_CAPTURE;
+  secondCategory = softwareDevice ? &PIN_CATEGORY_CAPTURE : &PIN_CATEGORY_PREVIEW;
+  firstCategoryName = softwareDevice ? "preview" : "capture";
+  secondCategoryName = softwareDevice ? "capture" : "preview";
+
+  hr = captureGraph->RenderStream(
+      firstCategory,
+      &MEDIATYPE_Video,
+      captureFilter,
+      grabberFilter,
+      nullFilter);
+  if (FAILED(hr))
   {
-    *errstr = errConnectFilters;
-    goto fail;
+    dshowTracef(
+        "render %s stream failed hr=0x%08lx; trying %s",
+        firstCategoryName,
+        (unsigned long)hr,
+        secondCategoryName);
+    hr = captureGraph->RenderStream(
+        secondCategory,
+        &MEDIATYPE_Video,
+        captureFilter,
+        grabberFilter,
+        nullFilter);
+    if (FAILED(hr))
+    {
+      dshowTracef("render %s stream failed hr=0x%08lx", secondCategoryName, (unsigned long)hr);
+      *errstr = errConnectFilters;
+      goto fail;
+    }
+    dshowTracef("render %s stream ok", secondCategoryName);
   }
-
-  safeRelease(&src);
-  safeRelease(&dst);
-
-  end = getPin(grabberFilter, PINDIR_OUTPUT);
-  nul = getPin(nullFilter, PINDIR_INPUT);
-  if (end == nullptr || nul == nullptr ||
-      FAILED(hr = graphBuilder->Connect(end, nul)))
+  else
   {
-    *errstr = errConnectFilters;
-    goto fail;
+    dshowTracef("render %s stream ok", firstCategoryName);
   }
-
-  safeRelease(&end);
-  safeRelease(&nul);
 
   safeRelease(&nullFilter);
   safeRelease(&captureFilter);
   safeRelease(&grabberFilter);
+  safeRelease(&captureGraph);
   safeRelease(&graphBuilder);
 
   {
     SampleGrabberCallback* cb = new SampleGrabberCallback(cam);
-    grabber->SetCallback(cb, 1);
+    // DirectShow callback mode:
+    // - mode 0: SampleCB
+    // - mode 1: BufferCB
+    //
+    // For software/virtual cameras (e.g. OBS Virtual Camera), prefer
+    // BufferCB mode. Some virtual sources emit only an initial sample in
+    // SampleCB mode and then stall.
+    int callbackMode = 0;
+    if (cam->name != nullptr && strncmp(cam->name, "@device:sw:", 11) == 0)
+    {
+      callbackMode = 1;
+    }
+    dshowTracef(
+        "set callback mode label=%s mode=%d",
+        cam->name ? cam->name : "(nil)",
+        callbackMode);
+    if (FAILED(grabber->SetCallback(cb, callbackMode)))
+    {
+      delete cb;
+      *errstr = errGrabber;
+      goto fail;
+    }
+
+    grabber->SetOneShot(FALSE);
+    grabber->SetBufferSamples(FALSE);
+    if (FAILED(mediaControl->Run()))
+    {
+      grabber->SetCallback(nullptr, 1);
+      delete cb;
+      *errstr = errNoControl;
+      goto fail;
+    }
+
     cam->grabber = (void*)grabber;
     cam->mediaControl = (void*)mediaControl;
     cam->callback = (void*)cb;
 
-    grabber->SetBufferSamples(true);
-    mediaControl->Run();
+    OAFilterState state;
+    if (SUCCEEDED(mediaControl->GetState(5000, &state)))
+    {
+      dshowTracef(
+          "media run ok label=%s state=%ld req=%dx%d fcc=0x%08x",
+          cam->name ? cam->name : "(nil)",
+          (long)state,
+          cam->width,
+          cam->height,
+          cam->fcc);
+    }
+    else
+    {
+      dshowTracef(
+          "media run ok label=%s state=(unknown) req=%dx%d fcc=0x%08x",
+          cam->name ? cam->name : "(nil)",
+          cam->width,
+          cam->height,
+          cam->fcc);
+    }
   }
 
   return 0;
 
 fail:
-  safeRelease(&src);
-  safeRelease(&dst);
-  safeRelease(&end);
-  safeRelease(&nul);
   safeRelease(&nullFilter);
   safeRelease(&grabber);
   safeRelease(&grabberFilter);
   safeRelease(&mediaControl);
   safeRelease(&captureFilter);
+  safeRelease(&captureGraph);
   safeRelease(&graphBuilder);
   safeRelease(&moniker);
   return 1;
@@ -578,22 +784,64 @@ fail:
 // SampleCB is not used in this app.
 HRESULT SampleGrabberCallback::SampleCB(double sampleTime, IMediaSample* sample)
 {
-  return S_OK;
+  if (sample == nullptr)
+    return S_OK;
+
+  BYTE* buf = nullptr;
+  if (FAILED(sample->GetPointer(&buf)) || buf == nullptr)
+    return S_OK;
+
+  LONG len = sample->GetActualDataLength();
+  return BufferCB(sampleTime, buf, len);
 }
 
 // BufferCB receives image from DirectShow.
 HRESULT SampleGrabberCallback::BufferCB(double sampleTime, BYTE* buf, LONG len)
 {
+  static std::atomic<uint64_t> callbackCount{0};
+  static std::atomic<uint64_t> shortFrameCount{0};
+
+  if (cam_ == nullptr || cam_->buf == 0 || cam_->width <= 0 || cam_->height <= 0 || buf == nullptr || len <= 0)
+  {
+    return S_OK;
+  }
+
+  uint64_t cb = callbackCount.fetch_add(1) + 1;
+  if (dshowTraceEnabled() && (cb <= 20 || cb % 30 == 0))
+  {
+    dshowTracef(
+        "buffercb frame label=%s count=%llu sampleTime=%.3f len=%ld",
+        cam_->name ? cam_->name : "(nil)",
+        (unsigned long long)cb,
+        sampleTime,
+        (long)len);
+  }
+
   BYTE* gobuf = (BYTE*)cam_->buf;
   const int nPix = cam_->width * cam_->height;
-  if (len > nPix * 2)
+  if (nPix <= 0 || cam_->width > 16384 || cam_->height > 16384)
   {
-    fprintf(stderr, "Wrong frame buffer size: %d > %d\n", len, nPix * 2);
     return S_OK;
   }
 
   if (cam_->fcc == FOURCC_NV12)
   {
+    const int expected = nPix + nPix / 2;
+    if (len < expected)
+    {
+      // Some drivers can emit short frames during startup/reconfigure.
+      uint64_t drops = shortFrameCount.fetch_add(1) + 1;
+      if (dshowTraceEnabled() && (drops <= 3 || drops % 60 == 0))
+      {
+        dshowTracef(
+            "buffercb short nv12 label=%s len=%ld expected>=%d drops=%llu",
+            cam_->name ? cam_->name : "(nil)",
+            (long)len,
+            expected,
+            (unsigned long long)drops);
+      }
+      return S_OK;
+    }
     // NV12: Y plane (nPix bytes) + interleaved UV plane (nPix/2 bytes).
     // Convert to I420 planar: Y + U + V separate planes.
     memcpy(gobuf, buf, nPix);
@@ -608,6 +856,22 @@ HRESULT SampleGrabberCallback::BufferCB(double sampleTime, BYTE* buf, LONG len)
   }
   else
   {
+    const int expected = nPix * 2;
+    if (len < expected)
+    {
+      // Avoid reading beyond callback buffer on short startup frames.
+      uint64_t drops = shortFrameCount.fetch_add(1) + 1;
+      if (dshowTraceEnabled() && (drops <= 3 || drops % 60 == 0))
+      {
+        dshowTracef(
+            "buffercb short yuy2 label=%s len=%ld expected>=%d drops=%llu",
+            cam_->name ? cam_->name : "(nil)",
+            (long)len,
+            expected,
+            (unsigned long long)drops);
+      }
+      return S_OK;
+    }
     // YUY2: packed YUYV. Convert to I422 planar.
     int yi = 0;
     int cbi = nPix;
@@ -636,6 +900,13 @@ HRESULT SampleGrabberCallback::BufferCB(double sampleTime, BYTE* buf, LONG len)
 // freeCamera closes device and frees all resources allocated by openCamera().
 void freeCamera(camera* cam)
 {
+  if (cam == nullptr)
+    return;
+
+  // Stop sample callbacks before releasing graph components.
+  if (cam->grabber)
+    ((ISampleGrabber*)cam->grabber)->SetCallback(nullptr, 1);
+
   if (cam->mediaControl)
     ((IMediaControl*)cam->mediaControl)->Stop();
 
@@ -645,7 +916,6 @@ void freeCamera(camera* cam)
   if (cam->callback)
   {
     ((SampleGrabberCallback*)cam->callback)->Release();
-    delete ((SampleGrabberCallback*)cam->callback);
     cam->callback = nullptr;
   }
 

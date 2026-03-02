@@ -11,6 +11,7 @@ import (
 type Params struct {
 	codec.BaseParams
 	Deadline                     time.Duration
+	Threads                      uint
 	RateControlEndUsage          RateControlMode
 	RateControlUndershootPercent uint
 	RateControlOvershootPercent  uint

@@ -5,8 +5,11 @@ import (
 	"fmt"
 	"image"
 	"io"
+	"log"
+	"os"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/pion/interceptor"
 	"github.com/pion/rtcp"
@@ -196,9 +199,27 @@ func (track *baseTrack) bind(ctx webrtc.TrackLocalContext, specializedTrack Trac
 	}
 
 	go func() {
+		trace := os.Getenv("SHARKBITE_MEDIADEVICES_TRACE") == "1"
+		tracePkt := os.Getenv("SHARKBITE_MEDIADEVICES_TRACE_PKT") == "1"
+		logf := func(format string, args ...interface{}) {
+			if trace {
+				log.Printf("mediadevices: "+format, args...)
+			}
+		}
+		isVP8 := strings.EqualFold(selectedCodec.MimeType, "video/VP8")
 		var doneCh chan<- struct{}
 		writer := ctx.WriteStream()
+		logf("bind loop start ctx=%s trackKind=%s selectedCodec=%s/%d", ctx.ID(), specializedTrack.Kind().String(), selectedCodec.MimeType, selectedCodec.PayloadType)
+		lastProgress := time.Now()
+		var (
+			readCalls    uint64
+			pktsSent     uint64
+			vp8Starts    uint64
+			vp8KeyStarts uint64
+			firstPktLogs uint64
+		)
 		defer func() {
+			logf("bind loop stop ctx=%s", ctx.ID())
 			close(stopRead)
 			encodedReader.Close()
 
@@ -215,22 +236,72 @@ func (track *baseTrack) bind(ctx webrtc.TrackLocalContext, specializedTrack Trac
 		for {
 			select {
 			case doneCh = <-signalCh:
+				logf("bind loop signal stop ctx=%s", ctx.ID())
 				return
 			default:
 			}
 
 			pkts, _, err := encodedReader.Read()
 			if err != nil {
+				logf("bind loop read error ctx=%s err=%v", ctx.ID(), err)
 				// explicitly ignore this error since the higher level should've reported this
 				return
 			}
+			readCalls++
+			logf("bind loop read ok ctx=%s packets=%d", ctx.ID(), len(pkts))
 
 			for _, pkt := range pkts {
+				// Force RTP header fields to match negotiated sender values.
+				// Some encoders/readers emit static PTs (e.g. 96) that don't
+				// match the negotiated PT selected in Bind.
+				pkt.Header.PayloadType = uint8(selectedCodec.PayloadType)
+				pkt.Header.SSRC = uint32(ctx.SSRC())
+				if trace && tracePkt && firstPktLogs < 6 {
+					log.Printf(
+						"mediadevices: bind loop pkt ctx=%s pt=%d ssrc=%d seq=%d ts=%d marker=%v targetPT=%d targetSSRC=%d",
+						ctx.ID(),
+						pkt.Header.PayloadType,
+						pkt.Header.SSRC,
+						pkt.Header.SequenceNumber,
+						pkt.Header.Timestamp,
+						pkt.Header.Marker,
+						selectedCodec.PayloadType,
+						ctx.SSRC(),
+					)
+					firstPktLogs++
+				}
+				if isVP8 {
+					start, key, ok := vp8StartKeyframe(pkt.Payload)
+					if ok && start {
+						vp8Starts++
+						if key {
+							vp8KeyStarts++
+						}
+					}
+				}
 				_, err = writer.WriteRTP(&pkt.Header, pkt.Payload)
 				if err != nil {
+					logf("bind loop write error ctx=%s err=%v", ctx.ID(), err)
 					track.onError(err)
 					return
 				}
+				pktsSent++
+			}
+
+			if trace && time.Since(lastProgress) >= 1*time.Second {
+				if isVP8 {
+					logf(
+						"bind loop progress ctx=%s reads=%d pktsSent=%d vp8Start=%d vp8KeyStart=%d",
+						ctx.ID(),
+						readCalls,
+						pktsSent,
+						vp8Starts,
+						vp8KeyStarts,
+					)
+				} else {
+					logf("bind loop progress ctx=%s reads=%d pktsSent=%d", ctx.ID(), readCalls, pktsSent)
+				}
+				lastProgress = time.Now()
 			}
 		}
 	}()
@@ -242,6 +313,65 @@ func (track *baseTrack) bind(ctx webrtc.TrackLocalContext, specializedTrack Trac
 	}
 
 	return selectedCodec, nil
+}
+
+// vp8StartKeyframe inspects an RTP payload in VP8 payload format.
+// Returns:
+// - start: payload marks start of a VP8 partition (S=1, PID=0)
+// - key: start payload appears to begin a keyframe (frame-tag bit0 == 0)
+// - ok: payload had enough bytes to inspect
+func vp8StartKeyframe(payload []byte) (start bool, key bool, ok bool) {
+	if len(payload) < 1 {
+		return false, false, false
+	}
+	b0 := payload[0]
+	x := (b0 & 0x80) != 0
+	s := (b0 & 0x10) != 0
+	pid := b0 & 0x0f
+	if !s || pid != 0 {
+		return false, false, true
+	}
+
+	i := 1
+	if x {
+		if len(payload) < i+1 {
+			return true, false, false
+		}
+		ext := payload[i]
+		i++
+		if (ext & 0x80) != 0 { // I: PictureID present
+			if len(payload) < i+1 {
+				return true, false, false
+			}
+			m := (payload[i] & 0x80) != 0
+			i++
+			if m {
+				if len(payload) < i+1 {
+					return true, false, false
+				}
+				i++
+			}
+		}
+		if (ext & 0x40) != 0 { // L: TL0PICIDX
+			if len(payload) < i+1 {
+				return true, false, false
+			}
+			i++
+		}
+		if (ext&0x20) != 0 || (ext&0x10) != 0 { // T or K => one more byte
+			if len(payload) < i+1 {
+				return true, false, false
+			}
+			i++
+		}
+	}
+
+	if len(payload) < i+1 {
+		return true, false, false
+	}
+	// VP8 frame tag first byte: bit0 == 0 means keyframe.
+	key = (payload[i] & 0x01) == 0
+	return true, key, true
 }
 
 func (track *baseTrack) rtcpReadLoop(reader interceptor.RTCPReader, keyFrameController codec.KeyFrameController, stopRead chan struct{}) {
@@ -290,8 +420,20 @@ func (track *baseTrack) unbind(ctx webrtc.TrackLocalContext) error {
 	}
 
 	doneCh := make(chan struct{})
-	ch <- doneCh
-	<-doneCh
+	// Avoid indefinitely blocking teardown when the bind loop is stuck in a
+	// blocking read and cannot service the stop signal.
+	const unbindTimeout = 2 * time.Second
+	select {
+	case ch <- doneCh:
+	case <-time.After(unbindTimeout):
+		logger.Warnf("unbind timeout sending stop signal (ctx=%s)", ctx.ID())
+		return nil
+	}
+	select {
+	case <-doneCh:
+	case <-time.After(unbindTimeout):
+		logger.Warnf("unbind timeout waiting for bind loop stop (ctx=%s)", ctx.ID())
+	}
 	return nil
 }
 
